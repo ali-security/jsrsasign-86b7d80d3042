@@ -1,0 +1,165 @@
+# Seal build: upstream ships no build/test workflow (only CodeQL), so this file
+# builds the npm package from npm/ exactly as the release does (`make aaa` +
+# `npm pack`) and runs both upstream test suites: the mocha tests in npm/test
+# (`npm test`) and the browser QUnit pages in test/*.html, headless in Chrome.
+# It also runs .github/seal-tests/t_dsa_shipped_bundle.js, the CVE-2026-155023 DSA
+# checks against the shipped npm/lib/jsrsasign.js (not packed into the tarball).
+name: seal-build
+
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: "Space-separated test files to run (npm/test t_*.js and/or test/*.html pages); empty runs the full suite"
+        required: false
+        default: ""
+
+env:
+  NPM_CONFIG_REGISTRY: https://:2026-04-17T23%3A28%3A57.832000Z@time-machines-npm.sealsecurity.io/
+
+jobs:
+  build-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 25
+
+      - name: Build npm/lib/jsrsasign.js (upstream npm/Makefile target)
+        working-directory: npm
+        run: make aaa
+
+      - name: Pack
+        working-directory: npm
+        run: |
+          npm i -g npm@11.12.1
+          mkdir -p ../dist
+          npm pack --pack-destination ../dist
+          ls -l ../dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: jsrsasign-tgz
+          path: dist/jsrsasign-*.tgz
+          if-no-files-found: error
+
+      - name: Install test dependencies
+        working-directory: npm
+        run: npm install --no-package-lock --no-audit --no-fund
+
+      - name: Test (mocha, npm/test)
+        working-directory: npm
+        run: |
+          FILTER="${{ inputs.test-filter }}"
+          if [ -z "$FILTER" ]; then
+            npm test
+          else
+            SEL=""
+            for f in $FILTER; do
+              case "$f" in *.js) SEL="$SEL test/$(basename "$f")";; esac
+            done
+            if [ -n "$SEL" ]; then npx mocha $SEL; else echo "test-filter selects no mocha test file"; fi
+          fi
+
+      - name: Test (seal, CVE-2026-155023 DSA checks on the shipped npm/lib/jsrsasign.js)
+        working-directory: npm
+        run: |
+          # The QUnit DSA pages load src/dsa-2.0.js; this mocha file requires the
+          # bundle that ships in the tarball. It lives under .github/ so it is not packed.
+          FILTER="${{ inputs.test-filter }}"
+          if [ -z "$FILTER" ] || echo " $FILTER " | grep -q "t_dsa_shipped_bundle.js"; then
+            npx mocha ../.github/seal-tests/t_dsa_shipped_bundle.js
+          else
+            echo "test-filter does not select t_dsa_shipped_bundle.js"
+          fi
+
+      - name: Install headless browser driver for QUnit pages
+        run: |
+          mkdir -p "$RUNNER_TEMP/qunit"
+          cd "$RUNNER_TEMP/qunit"
+          npm init -y >/dev/null
+          npm install puppeteer-core@24 --no-audit --no-fund
+          cat > run-qunit.js <<'EOF'
+          // Headless runner for jsrsasign's browser QUnit pages (test/*.html).
+          // usage: node run-qunit.js <baseUrl> <page.html> [page.html ...]
+          const puppeteer = require('puppeteer-core');
+          const HOOK = `(() => {
+            window.__seal = { tests: [], fails: [], done: null };
+            const attach = (Q) => {
+              if (!Q || Q.__sealHooked) return;
+              Q.__sealHooked = true;
+              Q.log(function (d) { if (!d.result) window.__seal.fails.push({ name: d.name, message: String(d.message), actual: String(d.actual), expected: String(d.expected) }); });
+              Q.testDone(function (d) { window.__seal.tests.push({ module: d.module, name: d.name, failed: d.failed, passed: d.passed, total: d.total }); });
+              Q.done(function (d) { window.__seal.done = { failed: d.failed, passed: d.passed, total: d.total }; });
+            };
+            // QUnit 1.x starts running tests on window 'load'; register callbacks before that.
+            document.addEventListener('DOMContentLoaded', () => { try { attach(window.QUnit); } catch (e) { window.__seal.hookError = String(e); } });
+          })();`;
+          (async () => {
+            const [base, ...pages] = process.argv.slice(2);
+            const browser = await puppeteer.launch({ executablePath: process.env.CHROME_PATH, headless: true, args: ['--no-sandbox'] });
+            let pagesFailed = 0, testsPassed = 0, testsFailed = 0, asserts = 0;
+            const summary = [];
+            for (const file of pages) {
+              const page = await browser.newPage();
+              const errors = [];
+              page.on('pageerror', (e) => errors.push(String(e)));
+              await page.evaluateOnNewDocument(HOOK);
+              let res = null;
+              try {
+                await page.goto(`${base}/${file}`, { waitUntil: 'load', timeout: 120000 });
+                await page.waitForFunction('window.__seal && window.__seal.done', { timeout: 300000, polling: 500 });
+                res = await page.evaluate('window.__seal');
+              } catch (e) { errors.push('runner: ' + e.message); }
+              if (res) {
+                for (const t of res.tests) {
+                  console.log(`${t.failed ? 'not ok' : 'ok'} - ${file} :: ${t.module ? t.module + ' :: ' : ''}${t.name} (${t.passed}/${t.total} assertions)`);
+                  if (t.failed) testsFailed++; else testsPassed++;
+                }
+                for (const f of res.fails) console.log(`  FAIL ${file} :: ${f.name}: ${f.message} actual=${f.actual} expected=${f.expected}`);
+                asserts += res.done.total;
+              }
+              const ok = res && res.done.failed === 0 && res.tests.length > 0;
+              if (!ok) pagesFailed++;
+              if (errors.length) console.log(`  page errors in ${file}: ${errors.join(' | ')}`);
+              summary.push(`${ok ? 'PASS' : 'FAIL'} ${file}: ${res ? `${res.tests.length} tests, ${res.done.passed}/${res.done.total} assertions passed, ${res.done.failed} failed` : 'did not complete'}`);
+              await page.close();
+            }
+            await browser.close();
+            console.log('\n===== QUnit summary =====');
+            summary.forEach((s) => console.log(s));
+            console.log(`QUnit pages: ${pages.length - pagesFailed} passed, ${pagesFailed} failed; tests: ${testsPassed} passed, ${testsFailed} failed; assertions: ${asserts}`);
+            process.exit(pagesFailed || pages.length === 0 ? 1 : 0);
+          })();
+          EOF
+
+      - name: Test (QUnit pages, test/*.html, headless Chrome)
+        env:
+          CHROME_PATH: /usr/bin/google-chrome
+        run: |
+          python3 -m http.server 8765 --bind 127.0.0.1 >/dev/null 2>&1 &
+          sleep 2
+          FILTER="${{ inputs.test-filter }}"
+          cd test
+          if [ -z "$FILTER" ]; then
+            PAGES="$(ls qunit-do-*.html) x509crl.html"
+          else
+            PAGES=""
+            for f in $FILTER; do
+              case "$f" in *.html) PAGES="$PAGES $(basename "$f")";; esac
+            done
+          fi
+          if [ -n "$PAGES" ]; then
+            node "$RUNNER_TEMP/qunit/run-qunit.js" http://127.0.0.1:8765/test $PAGES
+          else
+            echo "test-filter selects no QUnit page"
+          fi
+
+      - name: Skipped tests report
+        if: always()
+        run: |
+          echo "Tests/assertions excluded in the version patch (SEAL-SKIP comments), one per line with reason:"
+          grep -n 'SEAL-SKIP' test/*.html | sed -E 's#/\* ##' || echo "(none)"
